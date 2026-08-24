@@ -134,7 +134,6 @@ export class UmbInputMultiUrlElement extends UmbFormControlMixin<string, typeof 
 
 	#documentItemRepository = new UmbDocumentItemRepository(this);
 	#documentUrlRepository = new UmbDocumentUrlRepository(this);
-	#documentUrlsDataResolver = new UmbDocumentUrlsDataResolver(this);
 
 	#mediaItemRepository = new UmbMediaItemRepository(this);
 	#mediaUrlRepository = new UmbMediaUrlRepository(this);
@@ -270,72 +269,85 @@ export class UmbInputMultiUrlElement extends UmbFormControlMixin<string, typeof 
 			});
 	}
 
+	// Reordering the list must never trigger this: an item's resolved name/url is keyed by `unique` and
+	// stays valid regardless of position, so this only ever needs to resolve uniques it hasn't seen before.
 	#populateLinksNameAndUrl() {
-		this._resolvedLinkNames = [];
-		this._resolvedLinkUrls = [];
+		const currentUniques = new Set(this.#urls.map((link) => link.unique).filter((unique) => !!unique));
 
-		// Documents and media have URLs saved in the local link format.
-		// Display the actual URL to align with what the user sees when they selected it initially.
-		this.#urls.forEach(async (link) => {
-			if (!link.unique) return;
+		// Drop entries for items no longer in the list; keep everything else so already-resolved
+		// items never blank out while new/removed items are being resolved.
+		this._resolvedLinkNames = this._resolvedLinkNames.filter((entry) => currentUniques.has(entry.unique));
+		this._resolvedLinkUrls = this._resolvedLinkUrls.filter((entry) => currentUniques.has(entry.unique));
 
-			let name: string | undefined = undefined;
-			let url: string | undefined = undefined;
+		const resolvedNameUniques = new Set(this._resolvedLinkNames.map((entry) => entry.unique));
+		const resolvedUrlUniques = new Set(this._resolvedLinkUrls.map((entry) => entry.unique));
 
-			switch (link.type) {
-				case 'document': {
-					if (!link.name || link.name.length === 0) {
-						name = await this.#getNameForDocument(link.unique);
-					}
-					url = await this.#getUrlForDocument(link.unique);
-					break;
-				}
-				case 'media': {
-					if (!link.name || link.name.length === 0) {
-						name = await this.#getNameForMedia(link.unique);
-					}
-					url = await this.#getUrlForMedia(link.unique);
-					break;
-				}
-				default:
-					break;
+		const documentUniquesNeedingName: Array<string> = [];
+		const documentUniquesNeedingUrl: Array<string> = [];
+		const mediaUniquesNeedingName: Array<string> = [];
+		const mediaUniquesNeedingUrl: Array<string> = [];
+
+		for (const link of this.#urls) {
+			if (!link.unique) continue;
+
+			const needsName = (!link.name || link.name.length === 0) && !resolvedNameUniques.has(link.unique);
+			const needsUrl = !resolvedUrlUniques.has(link.unique);
+
+			if (link.type === 'document') {
+				if (needsName) documentUniquesNeedingName.push(link.unique);
+				if (needsUrl) documentUniquesNeedingUrl.push(link.unique);
+			} else if (link.type === 'media') {
+				if (needsName) mediaUniquesNeedingName.push(link.unique);
+				if (needsUrl) mediaUniquesNeedingUrl.push(link.unique);
 			}
+		}
 
-			if (name) {
-				const resolvedName = { unique: link.unique, name };
-				this._resolvedLinkNames = [...this._resolvedLinkNames, resolvedName];
-			}
-
-			if (url) {
-				const resolvedUrl = { unique: link.unique, url };
-				this._resolvedLinkUrls = [...this._resolvedLinkUrls, resolvedUrl];
-			}
-		});
+		if (documentUniquesNeedingName.length) this.#resolveDocumentNames(documentUniquesNeedingName);
+		if (documentUniquesNeedingUrl.length) this.#resolveDocumentUrls(documentUniquesNeedingUrl);
+		if (mediaUniquesNeedingName.length) this.#resolveMediaNames(mediaUniquesNeedingName);
+		if (mediaUniquesNeedingUrl.length) this.#resolveMediaUrls(mediaUniquesNeedingUrl);
 	}
 
-	async #getUrlForDocument(unique: string) {
-		const { data: data } = await this.#documentUrlRepository.requestItems([unique]);
-
-		this.#documentUrlsDataResolver.setData(data?.[0]?.urls);
-
-		const resolvedUrls = await this.#documentUrlsDataResolver.getUrls();
-		return resolvedUrls?.[0]?.url ?? '';
-	}
-
-	async #getUrlForMedia(unique: string) {
-		const { data } = await this.#mediaUrlRepository.requestItems([unique]);
-		return data?.[0].url ?? '';
-	}
-
-	async #getNameForDocument(unique: string) {
-		const { data } = await this.#documentItemRepository.requestItems([unique]);
+	async #resolveDocumentNames(uniques: Array<string>) {
+		const { data } = await this.#documentItemRepository.requestItems(uniques);
+		if (!data) return;
 		// TODO: [v17] Review usage of `item.variants[0].name` as this needs to be implemented properly! [LK]
-		return data?.[0]?.variants[0].name ?? '';
+		const resolved = data.map((item) => ({ unique: item.unique, name: item.variants[0].name }));
+		this._resolvedLinkNames = [...this._resolvedLinkNames, ...resolved];
 	}
 
-	async #getNameForMedia(unique: string) {
-		const { data } = await this.#mediaItemRepository.requestItems([unique]);
-		return data?.[0]?.name ?? '';
+	async #resolveMediaNames(uniques: Array<string>) {
+		const { data } = await this.#mediaItemRepository.requestItems(uniques);
+		if (!data) return;
+		const resolved = data.map((item) => ({ unique: item.unique, name: item.name }));
+		this._resolvedLinkNames = [...this._resolvedLinkNames, ...resolved];
+	}
+
+	async #resolveMediaUrls(uniques: Array<string>) {
+		const { data } = await this.#mediaUrlRepository.requestItems(uniques);
+		if (!data) return;
+		const resolved = data.map((item) => ({ unique: item.unique, url: item.url ?? '' }));
+		this._resolvedLinkUrls = [...this._resolvedLinkUrls, ...resolved];
+	}
+
+	async #resolveDocumentUrls(uniques: Array<string>) {
+		const { data } = await this.#documentUrlRepository.requestItems(uniques);
+		if (!data) return;
+
+		// Each document's urls are filtered to the current culture via its own resolver instance:
+		// sharing one mutable resolver across concurrently-resolving documents would let their
+		// setData/getUrls calls race and corrupt each other's result.
+		const resolved = await Promise.all(
+			data.map(async (item) => {
+				const resolver = new UmbDocumentUrlsDataResolver(this);
+				resolver.setData(item.urls);
+				const resolvedUrls = await resolver.getUrls();
+				resolver.destroy();
+				return { unique: item.unique, url: resolvedUrls?.[0]?.url ?? '' };
+			}),
+		);
+
+		this._resolvedLinkUrls = [...this._resolvedLinkUrls, ...resolved];
 	}
 
 	async #requestRemoveItem(index: number, name?: string) {
